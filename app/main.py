@@ -155,7 +155,13 @@ if result is not None:
     semantic_status = result.metrics.get("semantic_status", "unknown")
     semantic_backend = result.metrics.get("semantic_backend", "none")
     if semantic_status == "available":
-        st.success(f"Global semantic stage: {semantic_backend} · {result.metrics.get('semantic_classes_found', 0)} prompt classes returned masks.")
+        st.success(
+            f"Global semantic stage: {semantic_backend} · "
+            f"{result.metrics.get('semantic_classes_found', 0)} prompt classes · "
+            f"{result.metrics.get('semantic_instances_found', 0)} instances · "
+            f"{result.metrics.get('semantic_precision', 'n/a')} precision · "
+            f"{result.metrics.get('semantic_prompts_run', 0)} prompts."
+        )
     elif semantic_status == "not configured":
         st.info("SAM 3 is not configured yet. The full-resolution tile pipeline and texture/face priority are active; semantic object masks were skipped. " + result.metrics.get("semantic_message", ""))
     elif semantic_status == "error":
