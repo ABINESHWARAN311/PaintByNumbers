@@ -1,9 +1,19 @@
-# Install CUDA-enabled PyTorch separately; see docs/INSTALLATION.md.
-numpy>=1.26,<3
-scipy>=1.12,<2
-opencv-python-headless>=4.10,<5
-scikit-image>=0.24,<1
-scikit-learn>=1.5,<2
+# PaintByNumbers + SAM 3-compatible local Python stack (Python 3.12).
+# SAM 3 currently declares NumPy <2; keep the scientific stack compatible with it.
+# Install CUDA-enabled PyTorch separately via requirements-cuda.txt or the
+# PyTorch CUDA 12.8 index before installing this file.
+
+numpy==1.26.4
+scipy==1.15.3
+opencv-python-headless==4.11.0.86
+scikit-image==0.25.2
+scikit-learn==1.7.2
+pandas==2.2.3
+tifffile==2025.5.10
 Pillow>=10,<13
 streamlit>=1.40,<2
 reportlab>=4,<6
+
+# SAM 3 imports einops in its image-model path although it is listed as an
+# optional extra in upstream packaging.
+einops==0.8.2
