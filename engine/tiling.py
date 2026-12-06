@@ -33,11 +33,15 @@ def _tile_starts(length: int, tile_size: int, stride: int) -> list[int]:
     starts = list(range(0, length - tile_size + 1, stride))
     final_start = length - tile_size
     if starts[-1] != final_start:
-        # Avoid creating a tiny last step that would make the final two crops
-        # almost identical. Move the last crop to the edge instead; the final
-        # overlap may be slightly smaller than the requested overlap, but
-        # remains substantial and the full image stays covered.
-        if final_start - starts[-1] < tile_size // 2:
+        # Reposition the last crop only when the new step from the preceding
+        # crop still leaves a meaningful overlap. Otherwise append it: an
+        # additional crop is better than leaving an uncovered strip.
+        minimum_overlap = max(1, overlap // 2)
+        can_reposition = (
+            len(starts) >= 2
+            and tile_size - (final_start - starts[-2]) >= minimum_overlap
+        )
+        if can_reposition:
             starts[-1] = final_start
         else:
             starts.append(final_start)
