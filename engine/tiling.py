@@ -27,7 +27,7 @@ class Tile:
         return slice(self.y0, self.y1), slice(self.x0, self.x1)
 
 
-def _tile_starts(length: int, tile_size: int, stride: int) -> list[int]:
+def _tile_starts(length: int, tile_size: int, stride: int, overlap: int) -> list[int]:
     if length <= tile_size:
         return [0]
     starts = list(range(0, length - tile_size + 1, stride))
@@ -63,8 +63,8 @@ def make_overlapping_tiles(
         raise ValueError("Overlap must be non-negative and less than half the tile size.")
 
     stride = tile_size - overlap
-    xs = _tile_starts(image_width, tile_size, stride)
-    ys = _tile_starts(image_height, tile_size, stride)
+    xs = _tile_starts(image_width, tile_size, stride, overlap)
+    ys = _tile_starts(image_height, tile_size, stride, overlap)
 
     tiles: list[Tile] = []
     for y0 in ys:
