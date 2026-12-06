@@ -65,7 +65,7 @@ def _process_image(
         palette_size=palette_size,
         superpixel_count=superpixels_per_tile,
         minimum_region_area=minimum_area,
-        max_dimension=max(source.shape[:2]),
+        max_dimension=3000,
         detail_level=detail_level,
         face_detection=face_detection,
     )
