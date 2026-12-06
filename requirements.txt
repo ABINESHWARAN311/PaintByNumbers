@@ -1,0 +1,21 @@
+# PaintByNumbers + SAM 3-compatible local Python stack (Python 3.12).
+# SAM 3 currently declares NumPy <2; keep the scientific stack compatible with it.
+# Install CUDA-enabled PyTorch separately via requirements-cuda.txt or the
+# PyTorch CUDA 12.8 index before installing this file.
+
+numpy==1.26.4
+scipy==1.15.3
+opencv-python-headless==4.11.0.86
+scikit-image==0.25.2
+scikit-learn==1.7.2
+pandas==2.2.3
+tifffile==2025.5.10
+Pillow>=10,<13
+streamlit>=1.40,<2
+# Streamlit uses PyArrow; 26+ requires NumPy 2, while SAM 3 needs NumPy <2.
+pyarrow>=14,<26
+reportlab>=4,<6
+
+# SAM 3 imports einops in its image-model path although it is listed as an
+# optional extra in upstream packaging.
+einops==0.8.2
