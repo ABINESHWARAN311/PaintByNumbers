@@ -77,6 +77,10 @@ else:
                 st.session_state["pbn_result"] = _process_image(upload.getvalue(), palette_size, superpixels, minimum_area, max_dimension, detail_level, face_detection)
     except Exception as exc:
         st.error(f"Could not read or process this image: {exc}")
+        # Keep the traceback visible during development so edge cases can be
+        # diagnosed from the app instead of exposing only the exception text.
+        with st.expander("Technical details for debugging"):
+            st.exception(exc)
 
 result = st.session_state.get("pbn_result")
 if result is not None:
