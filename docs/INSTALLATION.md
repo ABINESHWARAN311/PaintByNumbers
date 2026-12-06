@@ -41,15 +41,17 @@ After activating the CUDA environment and confirming Hugging Face access, downlo
     hf auth whoami
     hf download facebook/sam3 sam3.pt --local-dir models
 
-The project setup bundle also includes an installer and smoke test. If the 3.2 GB checkpoint is already present, do not download it again. Add SAM 3's missing image-path dependency with:
+Install the consolidated Windows image-inference dependencies after installing the editable SAM 3 checkout:
 
-    python -m pip install einops==0.8.2
+    python -m pip install -r requirements-sam3-windows.txt
 
-Then run the smoke test:
+This optional set includes the image-path imports used by SAM 3 on Windows, including einops, pycocotools and the Windows Triton build. It is pinned for Python 3.12 with PyTorch 2.11.0+cu128; if you change the PyTorch build, verify the matching triton-windows version first.
 
-    python model_setup_bundle\smoke_test_sam3.py
+The project setup bundle also includes an installer and smoke test. If the 3.2 GB checkpoint is already present, do not download it again. Run the smoke test with explicit local paths:
 
-The official README lists einops and ninja among additional inference dependencies. The app does not require FlashAttention; do not install flash-attn on this Windows RTX 4060 environment as part of this setup.
+    python model_setup_bundle\smoke_test_sam3.py --repo .\models\sam3 --checkpoint .\models\sam3.pt
+
+The app's semantic adapter uses CUDA BF16 autocast when the GPU supports it (otherwise FP16), and keeps the same autocast context active for image encoding and text prompting. It reuses the full-image visual features across prompts; tiles are processed only after global masks are restored to original-image coordinates.
 
 ## 4. Check package health and launch
 
