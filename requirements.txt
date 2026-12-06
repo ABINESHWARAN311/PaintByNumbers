@@ -12,6 +12,8 @@ pandas==2.2.3
 tifffile==2025.5.10
 Pillow>=10,<13
 streamlit>=1.40,<2
+# Streamlit uses PyArrow; 26+ requires NumPy 2, while SAM 3 needs NumPy <2.
+pyarrow>=14,<26
 reportlab>=4,<6
 
 # SAM 3 imports einops in its image-model path although it is listed as an
