@@ -1,4 +1,4 @@
-"""Deterministic image-to-numbered-region pipeline; no model weights required."""
+"""Detail-aware image-to-numbered-region pipeline; no model weights required."""
 from __future__ import annotations
 import time
 import cv2
@@ -6,8 +6,12 @@ import numpy as np
 from scipy import ndimage as ndi
 from sklearn.cluster import MiniBatchKMeans
 from skimage.segmentation import slic
+from engine.detail import detect_detail_zones, make_detail_preview
 from engine.models import PaintByNumbersResult, PipelineSettings, Region
 from engine.render import render_numbered_template
+
+_DETAIL_MULTIPLIERS = {"Balanced": 1.6, "High": 2.5, "Very high": 3.4}
+
 
 def _resize_rgb(image: np.ndarray, max_dimension: int) -> np.ndarray:
     height, width = image.shape[:2]
@@ -16,20 +20,77 @@ def _resize_rgb(image: np.ndarray, max_dimension: int) -> np.ndarray:
     scale = max_dimension / float(largest)
     return cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
 
-def _lab_palette(lab: np.ndarray, palette_size: int, random_state: int) -> tuple[np.ndarray, np.ndarray]:
+
+def _lab_palette(lab: np.ndarray, palette_size: int, random_state: int, detail_mask: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Fit a Lab palette while deliberately oversampling high-priority details."""
     pixels = lab.reshape(-1, 3)
     sample_count = min(len(pixels), 60000)
     rng = np.random.default_rng(random_state)
-    sample = pixels if len(pixels) <= sample_count else pixels[rng.choice(len(pixels), sample_count, replace=False)]
+    if detail_mask is not None and np.any(detail_mask):
+        detail_pixels = lab[detail_mask].reshape(-1, 3)
+        general_pixels = lab[~detail_mask].reshape(-1, 3)
+        detail_count = int(round(sample_count * 0.42))
+        detail_sample = detail_pixels[rng.choice(len(detail_pixels), detail_count, replace=detail_count > len(detail_pixels))]
+        general_count = sample_count - detail_count
+        if len(general_pixels) == 0:
+            general_sample = pixels[rng.choice(len(pixels), general_count, replace=general_count > len(pixels))]
+        else:
+            general_sample = general_pixels[rng.choice(len(general_pixels), general_count, replace=general_count > len(general_pixels))]
+        sample = np.concatenate([general_sample, detail_sample], axis=0)
+    else:
+        sample = pixels if len(pixels) <= sample_count else pixels[rng.choice(len(pixels), sample_count, replace=False)]
     distinct_count = len(np.unique(sample, axis=0))
     cluster_count = max(1, min(palette_size, distinct_count, len(sample)))
-    model = MiniBatchKMeans(n_clusters=cluster_count, random_state=random_state, batch_size=min(4096, max(256, len(sample))), n_init=3, max_iter=100, reassignment_ratio=0.01)
+    model = MiniBatchKMeans(
+        n_clusters=cluster_count, random_state=random_state,
+        batch_size=min(4096, max(256, len(sample))), n_init=3,
+        max_iter=120, reassignment_ratio=0.01,
+    )
     model.fit(sample.astype(np.float32))
     centers = np.clip(np.rint(model.cluster_centers_), 0, 255).astype(np.uint8)
     palette_rgb = cv2.cvtColor(centers.reshape(1, -1, 3), cv2.COLOR_LAB2RGB).reshape(-1, 3)
     return centers.astype(np.float32), palette_rgb
 
-def _connected_regions(color_map: np.ndarray, lab: np.ndarray, minimum_area: int) -> tuple[np.ndarray, dict[int, int]]:
+
+def _adaptive_superpixels(filtered_rgb: np.ndarray, detail_mask: np.ndarray, settings: PipelineSettings) -> tuple[np.ndarray, int, int]:
+    """Run normal SLIC globally, then denser masked-SLIC only inside detail zones."""
+    height, width = detail_mask.shape
+    requested_segments = min(settings.superpixel_count, max(16, (height * width) // 20))
+    image_float = filtered_rgb.astype(np.float32) / 255.0
+    base = slic(
+        image_float, n_segments=requested_segments, compactness=10.0,
+        sigma=0.65, start_label=0, enforce_connectivity=True,
+        convert2lab=True, channel_axis=-1,
+    ).astype(np.int32)
+    base_count = int(base.max()) + 1
+    detail_pixels = int(detail_mask.sum())
+    coverage = detail_pixels / float(height * width)
+    multiplier = _DETAIL_MULTIPLIERS[settings.detail_level]
+    if detail_pixels < 100 or coverage < 0.002:
+        return base, base_count, 0
+
+    extra_segments = int(round(requested_segments * coverage * (multiplier - 1.0)))
+    extra_segments = max(20, extra_segments)
+    extra_segments = min(extra_segments, max(20, detail_pixels // 18))
+    refined = slic(
+        image_float, n_segments=extra_segments, compactness=4.0,
+        sigma=0.15, start_label=1, enforce_connectivity=True,
+        convert2lab=True, channel_axis=-1, mask=detail_mask,
+    ).astype(np.int32)
+
+    combined = base.copy()
+    next_label = base_count
+    for local_label in np.unique(refined[detail_mask]):
+        if local_label < 0:
+            continue
+        selected = detail_mask & (refined == local_label)
+        if np.any(selected):
+            combined[selected] = next_label
+            next_label += 1
+    return combined, base_count, next_label - base_count
+
+
+def _connected_regions(color_map: np.ndarray, lab: np.ndarray, minimum_area: int, detail_mask: np.ndarray | None = None) -> tuple[np.ndarray, dict[int, int]]:
     height, width = color_map.shape
     structure = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.uint8)
     components = np.zeros((height, width), dtype=np.int32)
@@ -57,6 +118,9 @@ def _connected_regions(color_map: np.ndarray, lab: np.ndarray, minimum_area: int
         local_y, local_x = np.nonzero(components[box] == region_id)
         if len(local_y) == 0: continue
         ys, xs = local_y + box[0].start, local_x + box[1].start
+        # Do not erase small components inside protected face/texture zones.
+        if detail_mask is not None and float(detail_mask[ys, xs].mean()) >= 0.08:
+            continue
         neighbours: list[np.ndarray] = []
         valid = ys > 0
         if np.any(valid): neighbours.append(components[ys[valid] - 1, xs[valid]])
@@ -82,8 +146,12 @@ def _connected_regions(color_map: np.ndarray, lab: np.ndarray, minimum_area: int
         target_box = bounds[target - 1]
         if target_box is None: bounds[target - 1] = box
         else:
-            bounds[target - 1] = (slice(min(target_box[0].start, box[0].start), max(target_box[0].stop, box[0].stop)), slice(min(target_box[1].start, box[1].start), max(target_box[1].stop, box[1].stop)))
+            bounds[target - 1] = (
+                slice(min(target_box[0].start, box[0].start), max(target_box[0].stop, box[0].stop)),
+                slice(min(target_box[1].start, box[1].start), max(target_box[1].stop, box[1].stop)),
+            )
     return components, region_color
+
 
 def _build_regions(region_map: np.ndarray, region_color: dict[int, int], min_label_radius: float = 3.5) -> tuple[list[Region], np.ndarray]:
     boxes = ndi.find_objects(region_map, max_label=int(region_map.max()))
@@ -103,7 +171,7 @@ def _build_regions(region_map: np.ndarray, region_color: dict[int, int], min_lab
         translated: list[np.ndarray] = []
         for contour in contours:
             if len(contour) < 3: continue
-            simplified = cv2.approxPolyDP(contour, 0.55, True).reshape(-1, 2)
+            simplified = cv2.approxPolyDP(contour, 0.35, True).reshape(-1, 2)
             simplified[:, 0] += box[1].start
             simplified[:, 1] += box[0].start
             translated.append(simplified.astype(np.int32))
@@ -122,8 +190,9 @@ def _build_regions(region_map: np.ndarray, region_color: dict[int, int], min_lab
         regions.append(Region(region_id, int(region_color[region_id] + 1), int(region_color[region_id]), area, center_x, center_y, font_size, float(radius), translated))
     return regions, color_map
 
+
 def generate_paint_by_numbers(image_rgb: np.ndarray, settings: PipelineSettings | None = None) -> PaintByNumbersResult:
-    """Convert an RGB image into a numbered template and colour reconstruction."""
+    """Convert an RGB image into a detail-aware numbered template and reconstruction."""
     started = time.perf_counter()
     settings = settings or PipelineSettings()
     settings.validate()
@@ -132,21 +201,40 @@ def generate_paint_by_numbers(image_rgb: np.ndarray, settings: PipelineSettings 
     if image_rgb.size == 0: raise ValueError("The uploaded image is empty.")
     source = _resize_rgb(np.ascontiguousarray(np.clip(image_rgb, 0, 255).astype(np.uint8)), settings.max_dimension)
     height, width = source.shape[:2]
+    detail_mask, face_boxes = detect_detail_zones(source, face_detection=settings.face_detection)
     filtered = cv2.bilateralFilter(source, d=7, sigmaColor=32, sigmaSpace=32)
-    lab = cv2.cvtColor(filtered, cv2.COLOR_RGB2LAB).astype(np.float32)
-    requested_segments = min(settings.superpixel_count, max(16, (height * width) // 20))
-    segments = slic(filtered.astype(np.float32) / 255.0, n_segments=requested_segments, compactness=10.0, sigma=0.7, start_label=0, enforce_connectivity=True, convert2lab=True, channel_axis=-1).astype(np.int32)
+    lab = cv2.cvtColor(source, cv2.COLOR_RGB2LAB).astype(np.float32)
+    segments, base_count, detail_count = _adaptive_superpixels(filtered, detail_mask, settings)
     segment_count = int(segments.max()) + 1
     segment_sizes = np.bincount(segments.ravel(), minlength=segment_count)
-    segment_means = np.stack([np.bincount(segments.ravel(), weights=lab[:, :, channel].ravel(), minlength=segment_count) / np.maximum(segment_sizes, 1) for channel in range(3)], axis=1)
-    centers, palette_rgb = _lab_palette(lab, settings.palette_size, settings.random_state)
+    segment_means = np.stack([
+        np.bincount(segments.ravel(), weights=lab[:, :, channel].ravel(), minlength=segment_count) /
+        np.maximum(segment_sizes, 1)
+        for channel in range(3)
+    ], axis=1)
+    centers, palette_rgb = _lab_palette(lab, settings.palette_size, settings.random_state, detail_mask)
     distances = ((segment_means[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
     quantized = distances.argmin(axis=1).astype(np.uint16)[segments]
-    region_map, region_color = _connected_regions(quantized, lab, settings.minimum_region_area)
+    region_map, region_color = _connected_regions(quantized, lab, settings.minimum_region_area, detail_mask)
     regions, color_map = _build_regions(region_map, region_color)
     palette_rgb = np.asarray(palette_rgb, dtype=np.uint8)
     preview = palette_rgb[color_map].astype(np.uint8)
     template = render_numbered_template((height, width), regions)
+    detail_preview = make_detail_preview(source, detail_mask, face_boxes)
     omitted = sum(region.label_font_size <= 0 for region in regions)
     elapsed = time.perf_counter() - started
-    return PaintByNumbersResult(source, preview, template, region_map, color_map, palette_rgb, regions, width, height, settings.palette_size, len(palette_rgb), omitted, settings, {"processing_seconds": round(elapsed, 3), "superpixels": segment_count, "regions": len(regions), "labelled_regions": len(regions) - omitted})
+    return PaintByNumbersResult(
+        source, preview, template, detail_preview, detail_mask, face_boxes,
+        region_map, color_map, palette_rgb, regions, width, height,
+        settings.palette_size, len(palette_rgb), omitted, settings,
+        {
+            "processing_seconds": round(elapsed, 3),
+            "superpixels": segment_count,
+            "base_superpixels": base_count,
+            "detail_superpixels": detail_count,
+            "regions": len(regions),
+            "labelled_regions": len(regions) - omitted,
+            "faces_detected": len(face_boxes),
+            "detail_coverage_percent": round(float(detail_mask.mean()) * 100.0, 1),
+        },
+    )

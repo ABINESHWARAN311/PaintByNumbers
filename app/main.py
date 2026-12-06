@@ -36,19 +36,25 @@ def _open_upload(file) -> np.ndarray:
     return np.asarray(image, dtype=np.uint8)
 
 @st.cache_data(show_spinner=False, max_entries=3)
-def _process_image(image_bytes: bytes, palette_size: int, superpixels: int, minimum_area: int, max_dimension: int):
+def _process_image(image_bytes: bytes, palette_size: int, superpixels: int, minimum_area: int, max_dimension: int, detail_level: str, face_detection: bool):
     image = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes))).convert("RGB")
     array = np.asarray(image, dtype=np.uint8)
-    settings = PipelineSettings(palette_size=palette_size, superpixel_count=superpixels, minimum_region_area=minimum_area, max_dimension=max_dimension)
+    settings = PipelineSettings(
+        palette_size=palette_size, superpixel_count=superpixels,
+        minimum_region_area=minimum_area, max_dimension=max_dimension,
+        detail_level=detail_level, face_detection=face_detection,
+    )
     return generate_paint_by_numbers(array, settings)
 
 with st.sidebar:
     st.header("Generation settings")
     palette_size = st.select_slider("Colour palette", options=[12, 18, 24, 30, 36, 42, 48, 56, 64, 72, 84, 96], value=36)
-    superpixels = st.slider("Region detail", min_value=250, max_value=2500, value=1100, step=50, help="Higher values create more initial regions and preserve finer details.")
-    minimum_area = st.slider("Merge tiny regions", min_value=0, max_value=500, value=70, step=10, help="Small regions are merged into their closest adjacent region.")
+    superpixels = st.slider("Region detail", min_value=250, max_value=2500, value=1100, step=50, help="Controls the broad segmentation density before local refinement.")
+    detail_level = st.select_slider("Detail preservation", options=["Balanced", "High", "Very high"], value="High", help="Adds finer superpixels in detected face and texture zones and protects their small regions from merging.")
+    face_detection = st.checkbox("Detect faces automatically", value=True, help="Expands the face detail zone to include hair, facial features, neckline and shirt placket.")
+    minimum_area = st.slider("Merge tiny regions outside detail zones", min_value=0, max_value=500, value=70, step=10, help="Tiny regions in protected face/texture zones are preserved. This setting applies elsewhere.")
     max_dimension = st.select_slider("Processing resolution", options=[800, 1000, 1200, 1400, 1600, 1800, 2000], value=1400)
-    st.caption("This first release uses SLIC superpixels and perceptual Lab colour clustering. SAM-assisted refinement is planned as an optional enhancement.")
+    st.caption("The detail detector combines OpenCV face detection with local texture and edge strength. It also works on non-human images.")
 
 st.subheader("1. Upload an image")
 upload = st.file_uploader("Choose a photograph", type=["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], help="Portraits, scenery, animals, buildings and objects are supported.")
@@ -67,8 +73,8 @@ else:
             st.write(f"Requested palette: **{palette_size} colours**")
             process = st.button("Generate template", type="primary", use_container_width=True)
         if process:
-            with st.spinner("Analysing colours, detecting regions and building the template…"):
-                st.session_state["pbn_result"] = _process_image(upload.getvalue(), palette_size, superpixels, minimum_area, max_dimension)
+            with st.spinner("Detecting detail zones, refining superpixels and building the template…"):
+                st.session_state["pbn_result"] = _process_image(upload.getvalue(), palette_size, superpixels, minimum_area, max_dimension, detail_level, face_detection)
     except Exception as exc:
         st.error(f"Could not read or process this image: {exc}")
 
@@ -76,19 +82,31 @@ result = st.session_state.get("pbn_result")
 if result is not None:
     st.divider()
     st.subheader("2. Review your result")
-    metrics = [("Palette colours", result.actual_palette_size), ("Connected regions", result.region_count), ("Numbered regions", result.metrics["labelled_regions"]), ("Processing time", f'{result.metrics["processing_seconds"]:.1f}s')]
-    columns = st.columns(4)
-    for col, (label, value) in zip(columns, metrics):
-        with col: st.markdown(f'<div class="metric"><strong>{value}</strong><span>{label}</span></div>', unsafe_allow_html=True)
+    metrics = [
+        ("Palette colours", result.actual_palette_size),
+        ("Connected regions", result.region_count),
+        ("Numbered regions", result.metrics["labelled_regions"]),
+        ("Faces detected", result.metrics["faces_detected"]),
+        ("Detail coverage", f'{result.metrics["detail_coverage_percent"]:.1f}%'),
+        ("Processing time", f'{result.metrics["processing_seconds"]:.1f}s'),
+    ]
+    columns = st.columns(3)
+    for index, (label, value) in enumerate(metrics):
+        with columns[index % 3]:
+            st.markdown(f'<div class="metric"><strong>{value}</strong><span>{label}</span></div>', unsafe_allow_html=True)
     if result.omitted_label_count:
-        st.warning(f"{result.omitted_label_count} very small regions were left unnumbered to avoid placing text outside their boundaries. Increase ‘Merge tiny regions’ or reduce region detail to simplify the template.")
-    tab_preview, tab_template, tab_palette = st.tabs(["Colour reconstruction", "Numbered template", "Palette key"])
+        st.warning(f"{result.omitted_label_count} very small regions were left unnumbered because there was not enough room for a legible label. Protected detail areas are less aggressively merged.")
+    tab_preview, tab_template, tab_details, tab_palette = st.tabs(["Colour reconstruction", "Numbered template", "Detail priority zones", "Palette key"])
     with tab_preview:
         c1, c2 = st.columns(2)
         with c1: st.image(result.source_rgb, caption="Original", use_container_width=True)
         with c2: st.image(result.preview_rgb, caption="Reconstructed using the selected palette", use_container_width=True)
         st.caption("The reconstruction shows how the image will look when painted using the generated palette.")
-    with tab_template: st.image(result.template_rgb, caption="Numbered region outline", use_container_width=True)
+    with tab_template:
+        st.image(result.template_rgb, caption="Numbered region outline", use_container_width=True)
+    with tab_details:
+        st.image(result.detail_preview_rgb, caption="Orange tint = detail-priority area; cyan box = detected face", use_container_width=True)
+        st.caption("These zones receive denser superpixels, extra representation in palette sampling and protection from tiny-region merging. The face zone extends upwards for hair and downwards towards the neckline and shirt buttons.")
     with tab_palette:
         palette_html = '<div class="palette-grid">'
         for index, hex_code in enumerate(result.palette_hex, start=1):
