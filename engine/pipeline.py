@@ -100,24 +100,38 @@ def _connected_regions(color_map: np.ndarray, lab: np.ndarray, minimum_area: int
         component_labels, count = ndi.label(color_map == color_index, structure=structure)
         if count == 0: continue
         mask = component_labels > 0
-        component_labels[mask] += next_id - 1
+        offset = next_id - 1
+        component_labels[mask] += offset
         components[mask] = component_labels[mask]
-        for local_id in range(1, count + 1): region_color[next_id + local_id - 1] = color_index
-        next_id += count
+        for local_id in range(1, count + 1):
+            region_color[offset + local_id] = color_index
+        # Derive the next ID from the labels actually written, rather than
+        # assuming the connected-component implementation always returns a
+        # perfectly contiguous maximum label.
+        next_id = max(next_id, int(component_labels.max()) + 1)
     if minimum_area <= 1 or next_id <= 2: return components, region_color
-    sizes = np.bincount(components.ravel(), minlength=next_id).astype(np.int64)
-    sums = [np.bincount(components.ravel(), weights=lab[:, :, channel].ravel(), minlength=next_id) for channel in range(3)]
+    # Size all lookup arrays from the actual maximum label in the component
+    # image. This prevents one-past-the-end indexing when labels contain gaps.
+    max_component_id = int(components.max())
+    lookup_size = max_component_id + 1
+    sizes = np.bincount(components.ravel(), minlength=lookup_size).astype(np.int64)
+    sums = [np.bincount(components.ravel(), weights=lab[:, :, channel].ravel(), minlength=lookup_size) for channel in range(3)]
     means = np.stack([values / np.maximum(sizes, 1) for values in sums], axis=1)
-    bounds = list(ndi.find_objects(components, max_label=next_id - 1))
+    bounds = list(ndi.find_objects(components, max_label=max_component_id))
     for region_id_raw in np.argsort(sizes[1:]) + 1:
         region_id = int(region_id_raw)
         area = int(sizes[region_id])
         if area == 0 or area >= minimum_area: continue
+        if region_id <= 0 or region_id > len(bounds):
+            continue
         box = bounds[region_id - 1]
         if box is None: continue
         local_y, local_x = np.nonzero(components[box] == region_id)
         if len(local_y) == 0: continue
         ys, xs = local_y + box[0].start, local_x + box[1].start
+        valid_coords = (ys >= 0) & (ys < height) & (xs >= 0) & (xs < width)
+        ys, xs = ys[valid_coords], xs[valid_coords]
+        if len(ys) == 0: continue
         # Do not erase small components inside protected face/texture zones.
         if detail_mask is not None and float(detail_mask[ys, xs].mean()) >= 0.08:
             continue
@@ -132,7 +146,10 @@ def _connected_regions(color_map: np.ndarray, lab: np.ndarray, minimum_area: int
         if np.any(valid): neighbours.append(components[ys[valid], xs[valid] + 1])
         if not neighbours: continue
         neighbour_ids, boundary_counts = np.unique(np.concatenate(neighbours), return_counts=True)
-        keep = (neighbour_ids != region_id) & (neighbour_ids != 0) & (sizes[neighbour_ids] > 0)
+        # Validate component IDs before using them as NumPy lookup indices.
+        valid_ids = (neighbour_ids > 0) & (neighbour_ids < sizes.size)
+        safe_ids = np.clip(neighbour_ids, 0, sizes.size - 1)
+        keep = valid_ids & (neighbour_ids != region_id) & (sizes[safe_ids] > 0)
         neighbour_ids, boundary_counts = neighbour_ids[keep], boundary_counts[keep]
         if len(neighbour_ids) == 0: continue
         delta = np.linalg.norm(means[neighbour_ids] - means[region_id], axis=1)
@@ -150,18 +167,33 @@ def _connected_regions(color_map: np.ndarray, lab: np.ndarray, minimum_area: int
                 slice(min(target_box[0].start, box[0].start), max(target_box[0].stop, box[0].stop)),
                 slice(min(target_box[1].start, box[1].start), max(target_box[1].stop, box[1].stop)),
             )
+    # Compact surviving labels after merges. This keeps all downstream
+    # lookup arrays aligned with the actual region IDs, even after holes form.
+    used_ids = np.unique(components)
+    used_ids = used_ids[used_ids > 0]
+    if len(used_ids):
+        remap = np.zeros(int(components.max()) + 1, dtype=np.int32)
+        remap[used_ids] = np.arange(1, len(used_ids) + 1, dtype=np.int32)
+        components = remap[components]
+        region_color = {new_id: region_color[int(old_id)] for new_id, old_id in enumerate(used_ids, start=1)}
     return components, region_color
 
 
 def _build_regions(region_map: np.ndarray, region_color: dict[int, int], min_label_radius: float = 3.5) -> tuple[list[Region], np.ndarray]:
-    boxes = ndi.find_objects(region_map, max_label=int(region_map.max()))
+    max_region_id = int(region_map.max())
+    boxes = ndi.find_objects(region_map, max_label=max_region_id)
     regions: list[Region] = []
-    color_lut = np.zeros(int(region_map.max()) + 1, dtype=np.uint16)
-    for region_id, color_index in region_color.items(): color_lut[region_id] = color_index
+    max_color_region_id = max(region_color, default=0)
+    color_lut = np.zeros(max(max_region_id, max_color_region_id) + 1, dtype=np.uint16)
+    for region_id, color_index in region_color.items():
+        if 0 < region_id < len(color_lut):
+            color_lut[region_id] = color_index
     color_map = color_lut[region_map]
     for region_id_raw in np.unique(region_map):
         region_id = int(region_id_raw)
         if region_id == 0: continue
+        if region_id <= 0 or region_id > len(boxes):
+            continue
         box = boxes[region_id - 1]
         if box is None: continue
         local_mask = (region_map[box] == region_id).astype(np.uint8)
