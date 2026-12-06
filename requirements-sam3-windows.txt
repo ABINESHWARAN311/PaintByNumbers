@@ -1,0 +1,23 @@
+# Optional SAM 3 image-inference dependencies for Windows.
+# Install PyTorch with the desired CUDA build separately, then install the
+# project's base requirements and SAM 3 editable checkout.
+#
+# This tested Windows set is aligned with Python 3.12 and PyTorch 2.11.0+cu128.
+# If you change the PyTorch version, re-check the matching triton-windows build.
+
+-r requirements.txt
+
+timm>=1.0.17
+ftfy==6.1.1
+iopath>=0.1.10
+regex
+tqdm
+typing_extensions
+huggingface_hub
+einops==0.8.2
+pycocotools==2.0.11
+psutil
+portalocker==3.2.0
+setuptools<82
+pywin32==311; platform_system == "Windows"
+triton-windows==3.6.0.post26; platform_system == "Windows"
