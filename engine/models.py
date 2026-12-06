@@ -55,4 +55,4 @@ class PaintByNumbersResult:
     def region_count(self) -> int: return len(self.regions)
     @property
     def palette_hex(self) -> list[str]:
-        return ["#{:02X}{:02X}{:02X}".format(*map(int, rgb)) for rgb in self.palette_rgb)
+        return ["#{:02X}{:02X}{:02X}".format(*map(int, rgb)) for rgb in self.palette_rgb]
